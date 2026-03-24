@@ -9,10 +9,13 @@ const app = express();
 const port = 3000;
 const passwordRounds = 10;
 const jwtSecret = "access_secret";
+const refreshSecret = "refresh_secret";
 const accessExpiresIn = "15m";
+const refreshExpiresIn = "7d";
 
 const users = [];
 const products = [];
+const refreshTokens = new Set();
 
 app.use(express.json());
 
@@ -57,6 +60,33 @@ async function hashPassword(password) {
 
 async function verifyPassword(password, passwordHash) {
   return bcrypt.compare(password, passwordHash);
+}
+
+function generateAccessToken(user) {
+  return jwt.sign(
+    {
+      sub: user.id,
+      email: user.email,
+    },
+    jwtSecret,
+    {
+      expiresIn: accessExpiresIn,
+    }
+  );
+}
+
+function generateRefreshToken(user) {
+  return jwt.sign(
+    {
+      sub: user.id,
+      email: user.email,
+      jti: nanoid(),
+    },
+    refreshSecret,
+    {
+      expiresIn: refreshExpiresIn,
+    }
+  );
 }
 
 function authMiddleware(req, res, next) {
@@ -156,6 +186,13 @@ const swaggerSpec = swaggerJsdoc({
           type: "object",
           properties: {
             accessToken: { type: "string" },
+          },
+        },
+        TokenPairResponse: {
+          type: "object",
+          properties: {
+            accessToken: { type: "string" },
+            refreshToken: { type: "string" },
           },
         },
         ProductRequest: {
@@ -269,18 +306,11 @@ app.post("/api/auth/login", async (req, res) => {
     return res.status(401).json({ error: "invalid credentials" });
   }
 
-  const accessToken = jwt.sign(
-    {
-      sub: user.id,
-      email: user.email,
-    },
-    jwtSecret,
-    {
-      expiresIn: accessExpiresIn,
-    }
-  );
+  const accessToken = generateAccessToken(user);
+  const refreshToken = generateRefreshToken(user);
+  refreshTokens.add(refreshToken);
 
-  return res.status(200).json({ accessToken });
+  return res.status(200).json({ accessToken, refreshToken });
 });
 
 /**
@@ -311,6 +341,61 @@ app.get("/api/auth/me", authMiddleware, (req, res) => {
   }
 
   return res.status(200).json(sanitizeUser(user));
+});
+
+/**
+ * @swagger
+ * /api/auth/refresh:
+ *   post:
+ *     summary: Refresh access and refresh tokens
+ *     tags: [Auth]
+ *     parameters:
+ *       - in: header
+ *         name: x-refresh-token
+ *         required: true
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: New token pair
+ *       400:
+ *         description: Refresh token is required
+ *       401:
+ *         description: Invalid or expired refresh token
+ */
+app.post("/api/auth/refresh", (req, res) => {
+  const refreshToken = req.headers["x-refresh-token"];
+
+  if (!refreshToken || typeof refreshToken !== "string") {
+    return res.status(400).json({ error: "refresh token header is required" });
+  }
+
+  if (!refreshTokens.has(refreshToken)) {
+    return res.status(401).json({ error: "invalid refresh token" });
+  }
+
+  try {
+    const payload = jwt.verify(refreshToken, refreshSecret);
+    const user = users.find((currentUser) => currentUser.id === payload.sub);
+
+    if (!user) {
+      return res.status(401).json({ error: "user not found" });
+    }
+
+    refreshTokens.delete(refreshToken);
+
+    const newAccessToken = generateAccessToken(user);
+    const newRefreshToken = generateRefreshToken(user);
+    refreshTokens.add(newRefreshToken);
+
+    return res.status(200).json({
+      accessToken: newAccessToken,
+      refreshToken: newRefreshToken,
+    });
+  } catch (error) {
+    refreshTokens.delete(refreshToken);
+    return res.status(401).json({ error: "invalid or expired refresh token" });
+  }
 });
 
 /**
