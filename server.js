@@ -1,12 +1,15 @@
 const express = require("express");
 const bcrypt = require("bcrypt");
 const { nanoid } = require("nanoid");
+const jwt = require("jsonwebtoken");
 const swaggerJsdoc = require("swagger-jsdoc");
 const swaggerUi = require("swagger-ui-express");
 
 const app = express();
 const port = 3000;
 const passwordRounds = 10;
+const jwtSecret = "access_secret";
+const accessExpiresIn = "15m";
 
 const users = [];
 const products = [];
@@ -54,6 +57,22 @@ async function hashPassword(password) {
 
 async function verifyPassword(password, passwordHash) {
   return bcrypt.compare(password, passwordHash);
+}
+
+function authMiddleware(req, res, next) {
+  const header = req.headers.authorization || "";
+  const [scheme, token] = header.split(" ");
+
+  if (scheme !== "Bearer" || !token) {
+    return res.status(401).json({ error: "missing or invalid authorization header" });
+  }
+
+  try {
+    req.user = jwt.verify(token, jwtSecret);
+    next();
+  } catch (error) {
+    return res.status(401).json({ error: "invalid or expired token" });
+  }
 }
 
 function validateUserPayload(body) {
@@ -131,6 +150,12 @@ const swaggerSpec = swaggerJsdoc({
           properties: {
             email: { type: "string", example: "ivan@example.com" },
             password: { type: "string", example: "qwerty123" },
+          },
+        },
+        TokenResponse: {
+          type: "object",
+          properties: {
+            accessToken: { type: "string" },
           },
         },
         ProductRequest: {
@@ -244,10 +269,48 @@ app.post("/api/auth/login", async (req, res) => {
     return res.status(401).json({ error: "invalid credentials" });
   }
 
-  return res.status(200).json({
-    login: true,
-    user: sanitizeUser(user),
-  });
+  const accessToken = jwt.sign(
+    {
+      sub: user.id,
+      email: user.email,
+    },
+    jwtSecret,
+    {
+      expiresIn: accessExpiresIn,
+    }
+  );
+
+  return res.status(200).json({ accessToken });
+});
+
+/**
+ * @swagger
+ * /api/auth/me:
+ *   get:
+ *     summary: Get current user by JWT token
+ *     tags: [Auth]
+ *     parameters:
+ *       - in: header
+ *         name: Authorization
+ *         required: true
+ *         schema:
+ *           type: string
+ *           example: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9
+ *     responses:
+ *       200:
+ *         description: Current user
+ *       401:
+ *         description: Invalid or missing token
+ *       404:
+ *         description: User not found
+ */
+app.get("/api/auth/me", authMiddleware, (req, res) => {
+  const user = users.find((currentUser) => currentUser.id === req.user.sub);
+  if (!user) {
+    return res.status(404).json({ error: "user not found" });
+  }
+
+  return res.status(200).json(sanitizeUser(user));
 });
 
 /**
@@ -353,7 +416,7 @@ app.route("/api/products")
  *         description: Product not found
  */
 app.route("/api/products/:id")
-  .get((req, res) => {
+  .get(authMiddleware, (req, res) => {
     const product = findProductById(req.params.id);
     if (!product) {
       return res.status(404).json({ error: "product not found" });
@@ -361,7 +424,7 @@ app.route("/api/products/:id")
 
     return res.status(200).json(product);
   })
-  .put((req, res) => {
+  .put(authMiddleware, (req, res) => {
     const product = findProductById(req.params.id);
     if (!product) {
       return res.status(404).json({ error: "product not found" });
@@ -379,7 +442,7 @@ app.route("/api/products/:id")
 
     return res.status(200).json(product);
   })
-  .delete((req, res) => {
+  .delete(authMiddleware, (req, res) => {
     const productIndex = products.findIndex((product) => product.id === req.params.id);
     if (productIndex === -1) {
       return res.status(404).json({ error: "product not found" });
